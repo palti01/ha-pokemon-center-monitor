@@ -2,6 +2,7 @@
 
 Die Xenia hat eine lokale Web-API (dieselbe, die ihre Weboberfläche benutzt):
   GET  /api/v2/diagram/get        -> Live-Daten als JSON (MA_STATUS 1 = an, 0 = aus)
+  GET  /api/v2/overview           -> Zähler (MA_EXTRACTIONS) und Wassermenge
   POST /api/v2/machine/control    -> Body {"action":"1"} an, {"action":"0"} aus
 Der Body ist JSON-Text, gesendet als application/x-www-form-urlencoded (wie im Browser).
 """
@@ -13,6 +14,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
 
@@ -26,6 +28,10 @@ CMD_TOPIC = f"{BASE}/power/set"
 STEAM_CMD_TOPIC = f"{BASE}/steam/set"
 SETTINGS_TOPIC = f"{BASE}/settings"
 SETTINGS_INTERVAL_S = 300
+SHOT_TOPIC = f"{BASE}/shot"
+BREWING = 3  # MA_STATUS während eines Bezugs
+BREW_POLL_S = 1
+MIN_SHOT_S = 10  # kürzere Läufe sind Spülungen und zählen nicht als Bezug
 
 DEVICE = {
     "identifiers": ["mahlkoenig_xenia"],
@@ -36,7 +42,7 @@ DEVICE = {
 
 
 def load_options(path="/data/options.json"):
-    opts = {"host": "192.168.178.84", "poll_interval_s": 15}
+    opts = {"host": "192.168.178.84", "poll_interval_s": 5}
     try:
         with open(path, encoding="utf-8") as f:
             opts.update({k: v for k, v in json.load(f).items() if v not in (None, "")})
@@ -81,6 +87,15 @@ class Xenia:
         """Sollwerte der Maschine (nur lesen)."""
         req = urllib.request.Request(
             f"{self.base}/api/v2/general",
+            headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"},
+        )
+        with self.lock, urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return json.load(r)
+
+    def overview(self):
+        """Bezugszähler und Wassermenge (nur lesen)."""
+        req = urllib.request.Request(
+            f"{self.base}/api/v2/overview",
             headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"},
         )
         with self.lock, urllib.request.urlopen(req, timeout=self.timeout) as r:
@@ -172,26 +187,105 @@ def discovery_messages():
             "suggested_display_precision": 1,
         }
     sensors = [
-        ("brew_boiler", "Brühboiler", "BB_SENS_TEMP_A", "°C", "temperature", None),
-        ("brew_group", "Brühgruppe", "BG_SENS_TEMP_A", "°C", "temperature", None),
-        ("steam_pressure", "Dampfboiler-Druck", "SB_SENS_PRESS", "bar", "pressure", None),
-        ("last_shot", "Letzte Bezugszeit", "EXTRACTION_TIME_MS", "s", "duration", "/ 1000"),
+        ("brew_boiler", "Brühboiler", "BB_SENS_TEMP_A", "°C", "temperature"),
+        ("brew_group", "Brühgruppe", "BG_SENS_TEMP_A", "°C", "temperature"),
+        ("steam_pressure", "Dampfboiler-Druck", "SB_SENS_PRESS", "bar", "pressure"),
     ]
-    for key, name, field, unit, dc, conv in sensors:
-        tpl = f"{{{{ value_json.{field} }}}}" if not conv else f"{{{{ (value_json.{field} | float(0)) {conv} }}}}"
+    for key, name, field, unit, dc in sensors:
         msgs[f"{DISCOVERY}/sensor/xenia/{key}/config"] = {
             **avail,
             "name": name,
             "unique_id": f"xenia_{key}",
             "default_entity_id": f"sensor.xenia_{key}",
             "state_topic": STATE_TOPIC,
-            "value_template": tpl,
+            "value_template": f"{{{{ value_json.{field} }}}}",
             "unit_of_measurement": unit,
             "device_class": dc,
             "state_class": "measurement",
             "suggested_display_precision": 1,
         }
+    # Abgeschlossene Bezüge: ein Eintrag je Bezug. force_update, damit auch zwei
+    # gleich lange Bezüge hintereinander beide im Verlauf stehen.
+    shots = {
+        "last_shot": {
+            "name": "Letzte Bezugszeit",
+            "value_template": "{{ value_json.duration_s }}",
+            "unit_of_measurement": "s",
+            "device_class": "duration",
+            "state_class": "measurement",
+            "suggested_display_precision": 1,
+            "json_attributes_topic": SHOT_TOPIC,
+            "force_update": True,
+        },
+        "last_shot_at": {
+            "name": "Letzter Bezug",
+            "value_template": "{{ value_json.ended_at }}",
+            "device_class": "timestamp",
+        },
+        "last_shot_volume": {
+            "name": "Letzte Wassermenge",
+            "value_template": "{{ value_json.volume_ml }}",
+            "unit_of_measurement": "mL",
+            "device_class": "volume",
+            "suggested_display_precision": 1,
+            "force_update": True,
+        },
+        "extractions": {
+            "name": "Bezüge gesamt",
+            "value_template": "{{ value_json.extractions }}",
+            "icon": "mdi:counter",
+            "state_class": "total_increasing",
+        },
+    }
+    for key, cfg in shots.items():
+        msgs[f"{DISCOVERY}/sensor/xenia/{key}/config"] = {
+            "device": DEVICE,  # ohne Verfügbarkeit: der letzte Bezug gilt auch bei ausgeschalteter Maschine
+            "unique_id": f"xenia_{key}",
+            "default_entity_id": f"sensor.xenia_{key}",
+            "state_topic": SHOT_TOPIC,
+            **cfg,
+        }
     return msgs
+
+
+def _num(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+class ShotTracker:
+    """Erkennt aus den Live-Daten, wann ein Bezug zu Ende ist, und liefert seine Dauer.
+
+    Die Maschine zählt EXTRACTION_TIME_MS während des Bezugs hoch, lässt den Endwert
+    danach kurz stehen und setzt ihn dann auf 0.
+    """
+
+    def __init__(self):
+        self.active = False
+        self.best = 0.0
+        self.last_seen = None
+
+    def update(self, data, now):
+        """Gibt (Dauer in s, Endzeit) zurück, sobald ein Bezug beendet ist, sonst None."""
+        seconds = (_num(data.get("EXTRACTION_TIME_MS")) or 0) / 1000
+        brewing = _num(data.get("MA_STATUS")) == BREWING
+        done = None
+        if self.active:
+            if brewing and seconds < self.best:  # neuer Bezug direkt im Anschluss
+                done = (self.best, self.last_seen)
+                self.best = 0.0
+            self.best = max(self.best, seconds)
+            if not brewing:
+                done = (self.best, now)
+                self.active = False
+        elif brewing:
+            self.active = True
+            self.best = seconds
+        if brewing:
+            self.last_seen = now
+        return done
 
 
 class Bridge:
@@ -201,6 +295,7 @@ class Bridge:
         self.poll_now = threading.Event()
         self.online = None
         self.next_settings = 0.0
+        self.shots = ShotTracker()
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="xenia_bridge")
         self.client.will_set(AVAIL_TOPIC, "offline", retain=True)
         self.client.on_connect = self.on_connect
@@ -248,21 +343,47 @@ class Bridge:
             log.info("Xenia %s", "erreichbar" if online else "nicht erreichbar")
             self.online = online
 
+    def publish_shot(self, duration, ended_at):
+        if duration < MIN_SHOT_S:
+            log.info("Kurzer Lauf (%.1f s), zählt nicht als Bezug", duration)
+            return
+        shot = {
+            "duration_s": round(duration, 1),
+            "ended_at": ended_at.isoformat(timespec="seconds"),
+            "volume_ml": None,
+            "extractions": None,
+        }
+        try:
+            data = self.xenia.overview()
+            volume, count = _num(data.get("PU_SENS_FLOW_METER_VOLUME")), _num(data.get("MA_EXTRACTIONS"))
+            shot["volume_ml"] = None if volume is None else round(volume, 1)
+            shot["extractions"] = None if count is None else int(count)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            log.warning("Zähler und Wassermenge nicht lesbar: %s", e)
+        self.client.publish(SHOT_TOPIC, json.dumps(shot), qos=1, retain=True)
+        log.info("Bezug beendet: %s", shot)
+
     def poll(self):
         try:
             data = self.xenia.status()
         except (urllib.error.URLError, OSError, ValueError) as e:
             log.debug("Abruf fehlgeschlagen: %s", e)
             self.set_online(False)
-            return
+            return False
         self.client.publish(STATE_TOPIC, json.dumps(data), retain=True)
         self.set_online(True)
+        done = self.shots.update(data, datetime.now(timezone.utc))
+        if done:
+            self.publish_shot(*done)
+        if self.shots.active:
+            return True  # Sollwerte erst nach dem Bezug lesen
         if time.monotonic() >= self.next_settings:
             try:
                 self.client.publish(SETTINGS_TOPIC, json.dumps(self.xenia.settings()), retain=True)
                 self.next_settings = time.monotonic() + SETTINGS_INTERVAL_S
             except (urllib.error.URLError, OSError, ValueError) as e:
                 log.debug("Sollwerte nicht lesbar: %s", e)
+        return False
 
     def run(self):
         host, port, user, pw = mqtt_credentials(self.opts)
@@ -270,16 +391,21 @@ class Bridge:
             self.client.username_pw_set(user, pw)
         self.client.connect_async(host, port, keepalive=60)
         self.client.loop_start()
-        interval = int(self.opts.get("poll_interval_s", 15))
+        interval = int(self.opts.get("poll_interval_s", 5))
         fast_until = 0.0
+        brewing = False
         while True:
-            triggered = self.poll_now.wait(timeout=2 if time.monotonic() < fast_until else interval)
+            if brewing:
+                timeout = BREW_POLL_S
+            else:
+                timeout = 2 if time.monotonic() < fast_until else interval
+            triggered = self.poll_now.wait(timeout=timeout)
             self.poll_now.clear()
             if triggered:
                 time.sleep(1)  # Maschine kurz schalten lassen
                 fast_until = time.monotonic() + 20  # nach Befehl 20 s lang alle 2 s abfragen
             if self.client.is_connected():
-                self.poll()
+                brewing = self.poll()
 
 
 def main():
