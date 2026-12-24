@@ -69,6 +69,14 @@ def mqtt_credentials(opts):
     )
 
 
+def _json_object(resp):
+    """Die Xenia antwortet gelegentlich mit "null" statt mit Daten: wie einen Lesefehler behandeln."""
+    data = json.load(resp)
+    if not isinstance(data, dict):
+        raise ValueError(f"unerwartete Antwort: {data!r}")
+    return data
+
+
 class Xenia:
     def __init__(self, host, timeout=6):
         self.base = f"http://{host}"
@@ -81,7 +89,7 @@ class Xenia:
             headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"},
         )
         with self.lock, urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.load(r)
+            return _json_object(r)
 
     def settings(self):
         """Sollwerte der Maschine (nur lesen)."""
@@ -90,7 +98,7 @@ class Xenia:
             headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"},
         )
         with self.lock, urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.load(r)
+            return _json_object(r)
 
     def overview(self):
         """Bezugszähler und Wassermenge (nur lesen)."""
@@ -99,7 +107,7 @@ class Xenia:
             headers={"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"},
         )
         with self.lock, urllib.request.urlopen(req, timeout=self.timeout) as r:
-            return json.load(r)
+            return _json_object(r)
 
     def set_steam(self, on):
         return self._post("/api/v2/toggle/sb", {"TOGGLE": 1 if on else 0})
@@ -267,6 +275,9 @@ class ShotTracker:
         self.best = 0.0
         self.last_seen = None
 
+    def recently_brewing(self, now):
+        return self.active and (now - self.last_seen).total_seconds() < 60
+
     def update(self, data, now):
         """Gibt (Dauer in s, Endzeit) zurück, sobald ein Bezug beendet ist, sonst None."""
         seconds = (_num(data.get("EXTRACTION_TIME_MS")) or 0) / 1000
@@ -278,7 +289,9 @@ class ShotTracker:
                 self.best = 0.0
             self.best = max(self.best, seconds)
             if not brewing:
-                done = (self.best, now)
+                # War die Maschine länger nicht lesbar, zählt der letzte gesehene Moment.
+                gap = (now - self.last_seen).total_seconds()
+                done = (self.best, now if gap <= 30 else self.last_seen)
                 self.active = False
         elif brewing:
             self.active = True
@@ -368,6 +381,8 @@ class Bridge:
             data = self.xenia.status()
         except (urllib.error.URLError, OSError, ValueError) as e:
             log.debug("Abruf fehlgeschlagen: %s", e)
+            if self.shots.recently_brewing(datetime.now(timezone.utc)):
+                return True  # kurzer Aussetzer mitten im Bezug: gleich noch einmal lesen
             self.set_online(False)
             return False
         self.client.publish(STATE_TOPIC, json.dumps(data), retain=True)
@@ -405,7 +420,11 @@ class Bridge:
                 time.sleep(1)  # Maschine kurz schalten lassen
                 fast_until = time.monotonic() + 20  # nach Befehl 20 s lang alle 2 s abfragen
             if self.client.is_connected():
-                brewing = self.poll()
+                try:
+                    brewing = self.poll()
+                except Exception:  # ein unerwarteter Wert darf die App nie beenden
+                    log.exception("Unerwarteter Fehler beim Abruf, es geht weiter")
+                    brewing = False
 
 
 def main():
